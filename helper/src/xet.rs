@@ -2,7 +2,9 @@
 //!
 //! Each file upload runs in a detached task fed through a channel, so a dropped request (the local
 //! gateway serves BuildKit) never cancels a xet-core future: its shard-cache lock is not
-//! cancel-safe. Downloads skip xet-core's chunk cache unless `HF_IMAGE_CHUNK_CACHE_BYTES` sizes it:
+//! cancel-safe. A file dropped before its end is finished all the same, and never registered: xet-core
+//! keeps no file half done (its debug builds check at commit), and a new attempt at the same bytes
+//! deduplicates against what it sent. Downloads skip xet-core's chunk cache unless `HF_IMAGE_CHUNK_CACHE_BYTES` sizes it:
 //! it makes re-pulls of rebuilt layers cheaper, but a cold pull writes every layer twice.
 
 use std::sync::Arc;
@@ -70,7 +72,8 @@ impl Xet {
     pub async fn uploader(&self) -> anyhow::Result<Uploader> {
         let session =
             FileUploadSession::new(self.config(true).await?).await.context("failed to open an upload session")?;
-        Ok(Uploader { session })
+        let (files, ended) = mpsc::channel(1);
+        Ok(Uploader { session, files, ended })
     }
 
     pub async fn downloader(&self) -> anyhow::Result<Downloader> {
@@ -135,22 +138,31 @@ impl ChunkCache for CountedCache {
 
 pub struct Uploader {
     session: Arc<FileUploadSession>,
+    /// Held by each file's task: [`Uploader::finalize`] waits for them all.
+    files: mpsc::Sender<()>,
+    ended: mpsc::Receiver<()>,
 }
 
 impl Uploader {
-    /// Starts uploading one file; bytes go through [`FileUpload::write`].
-    pub fn file(&self, name: &str, size: Option<u64>) -> anyhow::Result<FileUpload> {
+    /// Starts uploading one file; bytes go through [`FileUpload::write`]. Its size is not given up
+    /// front: xet-core's progress would then wait at commit for the rest of a file dropped halfway.
+    pub fn file(&self, name: &str) -> anyhow::Result<FileUpload> {
         let (_, mut cleaner) = self
             .session
-            .start_clean(Some(name.into()), size, Sha256Policy::Skip)
+            .start_clean(Some(name.into()), None, Sha256Policy::Skip)
             .context("failed to start an upload")?;
         let (tx, mut rx) = mpsc::channel::<Msg>(8);
+        let live = self.files.clone();
         let join = tokio::spawn(async move {
+            let _live = live;
             loop {
                 match rx.recv().await {
                     Some(Msg::Data(b)) => cleaner.add_data_from_bytes(b).await.context("upload failed")?,
                     Some(Msg::Done) => break,
-                    None => bail!("upload abandoned"),
+                    None => {
+                        let _ = cleaner.finish().await;
+                        bail!("upload abandoned");
+                    }
                 }
             }
             let (info, metrics) = cleaner.finish().await.context("upload failed")?;
@@ -160,7 +172,10 @@ impl Uploader {
     }
 
     /// Uploads the remaining data and file metadata; files are readable (and registrable) after.
-    pub async fn finalize(self) -> anyhow::Result<Sent> {
+    /// Waits for the files dropped before their end to be finished: none may be left open.
+    pub async fn finalize(mut self) -> anyhow::Result<Sent> {
+        drop(self.files);
+        while self.ended.recv().await.is_some() {}
         let m = self.session.finalize().await.context("upload commit failed")?;
         Ok(Sent { bytes: m.total_bytes_uploaded, total: m.total_bytes, deduplicated: m.deduped_bytes })
     }

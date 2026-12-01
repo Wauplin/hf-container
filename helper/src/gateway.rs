@@ -140,12 +140,12 @@ impl Gateway {
     }
 
     /// Starts a file in the current upload session (opening one if needed).
-    async fn start_file(&self, size: Option<u64>) -> anyhow::Result<FileUpload> {
+    async fn start_file(&self) -> anyhow::Result<FileUpload> {
         let mut b = self.batch.lock().await;
         if b.uploader.is_none() {
             b.uploader = Some(self.xet.uploader().await?);
         }
-        let file = b.uploader.as_ref().expect("opened").file("blob", size)?;
+        let file = b.uploader.as_ref().expect("opened").file("blob")?;
         b.in_flight += 1;
         Ok(file)
     }
@@ -319,7 +319,7 @@ async fn feed(gw: &Arc<Gateway>, session: &Arc<Mutex<Session>>, body: Body) -> a
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
         if s.upload.is_none() {
-            s.upload = Some(gw.start_file(None).await?);
+            s.upload = Some(gw.start_file().await?);
         }
         s.hasher.update(&chunk);
         s.size += chunk.len() as u64;
@@ -403,7 +403,7 @@ async fn finish(gw: &Gateway, ns: &str, name: &str, session: Arc<Mutex<Session>>
     let mut s = session.lock().await;
     let file = match s.upload.take() {
         Some(f) => Ok(f),
-        None => gw.start_file(Some(0)).await,
+        None => gw.start_file().await,
     };
     let file = match file {
         Ok(f) => f,
@@ -555,5 +555,30 @@ mod tests {
         assert_eq!(manifest.text().await.unwrap(), "manifest");
         let other = get("/v2/acme/other/manifests/v1", basic("Basic")).await.unwrap();
         assert_eq!(other.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_abandoned_upload_leaves_the_batch_committable() {
+        let cas = tempfile::tempdir().unwrap();
+        let cas_url = format!("local://{}", cas.path().display());
+        let token = move || async move {
+            axum::Json(serde_json::json!({ "casUrl": cas_url, "accessToken": "t", "exp": 4102444800u64 }))
+        };
+        let upstream = Router::new()
+            .route("/v2/", get(|| async { StatusCode::OK }))
+            .route("/v2/{ns}/{name}/_hf/xet-token", get(token));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let registry = Registry::new(&ImageRef::parse(&format!("{addr}/acme/app")).unwrap(), None, true).unwrap();
+        let gw = Gateway::new(registry.clone(), Xet::new(registry).unwrap());
+
+        // A client that went away halfway through its blob.
+        let mut upload = gw.start_file().await.unwrap();
+        upload.write(Bytes::from(vec![7u8; 1 << 20])).await.unwrap();
+        let session =
+            Session { upload: Some(upload), hasher: Sha256::new(), size: 0, started: std::time::Instant::now() };
+        gw.abandon(&Arc::new(Mutex::new(session))).await;
+        gw.flush().await.unwrap();
     }
 }

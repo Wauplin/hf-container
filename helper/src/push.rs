@@ -2,14 +2,15 @@
 //! Xet deduplicates them chunk by chunk. A layer the registry already has (probed by diff_id) is
 //! never read; a new one is decompressed once and only its new chunks are uploaded. With
 //! `preserve_digests`, blobs and manifests are pushed byte for byte instead. The image is read from
-//! the daemon's store, an OCI layout, or another registry (`hf image copy`).
+//! the daemon's store, an OCI layout, or another registry (`hf image copy`). A remote blob whose body
+//! breaks off while it streams starts over from its first byte, a few times.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
@@ -21,11 +22,11 @@ use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc};
 
 use crate::containerd::{Containerd, Store};
 use crate::oci::{self, Compression, Descriptor, Index, Manifest, diff_ids, is_index, sha256};
-use crate::progress::{self, Bar};
+use crate::progress::{self, Bar, Layer};
 use crate::reference::ImageRef;
 use crate::registry::{Registration, Registry};
 use crate::util;
-use crate::xet::{FileUpload, Uploader, Xet};
+use crate::xet::{FileUpload, Uploaded, Uploader, Xet};
 
 const DECODE_CHUNK: usize = 4 << 20;
 
@@ -64,12 +65,60 @@ pub trait Source: Send + Sync {
         if size > MAX_IN_MEMORY {
             bail!("blob {digest} is {size} bytes, over the {MAX_IN_MEMORY} read into memory");
         }
-        collect(self.read(digest, size).await?).await
+        restarted(None, || async move { collect(self.read(digest, size).await?).await }).await
     }
 }
 
 /// The largest blob read into memory: image configs are kilobytes.
 const MAX_IN_MEMORY: u64 = 64 << 20;
+
+/// Attempts at a blob whose remote body breaks off: each starts it over with a new `GET`.
+const ATTEMPTS: u32 = 4;
+/// The wait before a blob starts over, doubled each time.
+const BACKOFF: Duration = if cfg!(test) { Duration::from_millis(10) } else { Duration::from_secs(1) };
+/// A remote body that sends nothing for this long has broken off.
+const STALL: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(60) };
+
+/// A remote blob's body that broke off as it streamed: the connection dropped, a read failed, or
+/// nothing came for [`STALL`]. Started over, the blob may well come whole.
+#[derive(Debug)]
+struct Broken {
+    digest: String,
+    cause: String,
+}
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "blob {}: the download broke off: {}", self.digest, self.cause)
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// `attempt`'s result, attempted again while a remote body breaks off, [`ATTEMPTS`] times at most:
+/// each attempt reads the blob from its start, and first takes back what the last one counted on
+/// `progress`. Every other error is final: the request itself was retried already.
+async fn restarted<T, F, Fut>(progress: Option<&Layer>, mut attempt: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let mut backoff = BACKOFF;
+    for n in 1..ATTEMPTS {
+        match attempt().await {
+            Err(e) if e.chain().any(|c| c.is::<Broken>()) => {
+                tracing::warn!("{e:#}; starting it over in {backoff:?} (attempt {} of {ATTEMPTS})", n + 1);
+                if let Some(p) = progress {
+                    p.restart();
+                }
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+            result => return result,
+        }
+    }
+    attempt().await
+}
 
 /// A stream's bytes.
 async fn collect(mut s: BoxStream<'static, anyhow::Result<Bytes>>) -> anyhow::Result<Bytes> {
@@ -163,12 +212,28 @@ impl Source for Remote {
         let m = self.registry.manifest(digest).await?;
         Ok(Some(m.with_context(|| format!("manifest {digest} of {} not found", self.image))?.bytes))
     }
+    /// The body fails with [`Broken`] when it breaks off or stalls.
     async fn open(&self, digest: &str, size: u64) -> anyhow::Result<BoxStream<'static, anyhow::Result<Bytes>>> {
         let resp = self.registry.download(digest).await?;
         if let Some(n) = resp.content_length().filter(|n| *n != size) {
             bail!("blob {digest} is {n} bytes by its Content-Length, not {size}");
         }
-        Ok(resp.bytes_stream().map_err(anyhow::Error::from).boxed())
+        let digest = digest.to_string();
+        let body = futures::stream::unfold(Some(resp.bytes_stream()), move |body| {
+            let digest = digest.clone();
+            async move {
+                let mut body = body?;
+                let cause = match tokio::time::timeout(STALL, body.next()).await {
+                    Ok(Some(Ok(b))) => return Some((Ok(b), Some(body))),
+                    Ok(None) => return None,
+                    // Its URL can be signed.
+                    Ok(Some(Err(e))) => format!("{:#}", anyhow::Error::new(e.without_url())),
+                    Err(_) => format!("nothing came for {STALL:?}"),
+                };
+                Some((Err(Broken { digest, cause }.into()), None))
+            }
+        });
+        Ok(body.boxed())
     }
 }
 
@@ -519,20 +584,12 @@ impl<'a> Ctx<'a> {
                 // The registry's size, not the source's unread descriptor: a converted manifest says it.
                 return existing.size.with_context(|| format!("the registry gave no size for blob {}", d.digest));
             }
-            let mut stream = self.source.read(&d.digest, d.size).await?;
-            let mut up = self.uploader.file(&d.digest, Some(d.size))?;
             if let Some(p) = &progress {
                 p.state("uploading");
             }
-            while let Some(b) = stream.next().await {
-                let b = b?;
-                if progress.is_some() {
-                    self.moved.add(b.len() as u64);
-                }
-                up.write(b).await?;
-            }
-            let done = up.finish().await?;
-            if let Some(p) = &progress {
+            let progress = progress.as_ref();
+            let done = restarted(progress, || self.send_blob(d, progress)).await?;
+            if let Some(p) = progress {
                 p.state("done");
             }
             let registration = Registration { digest: d.digest.clone(), xet_hash: done.hash, size: d.size };
@@ -542,6 +599,20 @@ impl<'a> Ctx<'a> {
         .await
     }
 
+    /// Reads a blob from the source into a new upload, counting its bytes on `progress`.
+    async fn send_blob(&self, d: &Descriptor, progress: Option<&Layer>) -> anyhow::Result<Uploaded> {
+        let mut stream = self.source.read(&d.digest, d.size).await?;
+        let mut up = self.uploader.file(&d.digest)?;
+        while let Some(b) = stream.next().await {
+            let b = b?;
+            if let Some(p) = progress {
+                p.add(b.len() as u64);
+            }
+            up.write(b).await?;
+        }
+        up.finish().await
+    }
+
     /// Uploads a config already read, unless the registry has it.
     async fn small_blob(&self, digest: &str, bytes: Bytes) -> anyhow::Result<u64> {
         self.once(digest, || async {
@@ -549,7 +620,7 @@ impl<'a> Ctx<'a> {
             if self.registry.blob(digest).await?.is_some() {
                 return Ok(size);
             }
-            let mut up = self.uploader.file(digest, Some(size))?;
+            let mut up = self.uploader.file(digest)?;
             up.write(bytes).await?;
             let done = up.finish().await?;
             let registration = Registration { digest: digest.into(), xet_hash: done.hash, size };
@@ -573,10 +644,13 @@ impl<'a> Ctx<'a> {
                 self.totals.lock().await.existing += layer.size;
                 return existing.size.with_context(|| format!("the registry gave no size for layer {diff_id}"));
             }
-            let stream = self.source.read(&layer.digest, layer.size).await?;
-            let upload = self.uploader.file(diff_id, None)?;
             progress.state("uploading");
-            let (digest, size, done) = decode_into(stream, upload, self.moved).await?;
+            let p = &progress;
+            let (digest, size, done) = restarted(Some(p), || async move {
+                let stream = self.source.read(&layer.digest, layer.size).await?;
+                decode_into(stream, self.uploader.file(diff_id)?, p).await
+            })
+            .await?;
             if digest != diff_id {
                 bail!("layer {} decompresses to {digest}, the config says {diff_id}", layer.digest);
             }
@@ -593,8 +667,8 @@ impl<'a> Ctx<'a> {
 async fn decode_into(
     mut stream: BoxStream<'static, anyhow::Result<Bytes>>,
     mut upload: FileUpload,
-    read: &Bar,
-) -> anyhow::Result<(String, u64, crate::xet::Uploaded)> {
+    read: &Layer,
+) -> anyhow::Result<(String, u64, Uploaded)> {
     let (in_tx, in_rx) = mpsc::channel::<Bytes>(8);
     let (out_tx, mut out_rx) = mpsc::channel::<Bytes>(4);
     let decoder = tokio::task::spawn_blocking(move || -> anyhow::Result<(String, u64)> {
@@ -694,6 +768,19 @@ mod tests {
     struct Fake {
         top: (String, String),
         blobs: HashMap<String, Bytes>,
+        /// Served, blobs whose body breaks off halfway: so many times, then whole.
+        breaks: HashMap<String, (u32, Break)>,
+        /// Served, the `GET`s of each blob.
+        gets: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    }
+
+    /// How a served body breaks off halfway.
+    #[derive(Clone, Copy)]
+    enum Break {
+        /// The connection drops.
+        Cut,
+        /// Nothing more comes.
+        Stall,
     }
 
     impl Fake {
@@ -809,8 +896,30 @@ mod tests {
         let blobs = |Path((_, _, digest)): Path<(String, String, String)>| async move {
             (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, format!("/storage/{digest}"))])
         };
-        let storage =
-            move |Path(digest): Path<String>| async move { s.blobs.get(&digest).cloned().ok_or(StatusCode::NOT_FOUND) };
+        let storage = move |Path(digest): Path<String>| async move {
+            let Some(b) = s.blobs.get(&digest).cloned() else { return StatusCode::NOT_FOUND.into_response() };
+            let n = {
+                let mut gets = s.gets.lock().unwrap();
+                let n = gets.entry(digest.clone()).or_default();
+                *n += 1;
+                *n
+            };
+            let Some(&(times, how)) = s.breaks.get(&digest).filter(|(times, _)| n <= *times) else {
+                return b.into_response();
+            };
+            let len = b.len().to_string();
+            let half = futures::stream::once(async move { Ok::<_, std::io::Error>(b.slice(..b.len() / 2)) });
+            let rest = futures::stream::once(async move {
+                match how {
+                    Break::Stall => futures::future::pending::<()>().await,
+                    // Once the client has the head and the first half: a cut before is a failed request.
+                    Break::Cut => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                }
+                Err(std::io::Error::other(format!("cut {n} of {times}")))
+            });
+            let body = axum::body::Body::from_stream(half.chain(rest));
+            ([(header::CONTENT_LENGTH, len)], body).into_response()
+        };
         let app = Router::new()
             .route("/v2/", get(|| async { StatusCode::OK }))
             .route("/v2/{ns}/{name}/manifests/{reference}", get(manifests))
@@ -1004,11 +1113,14 @@ mod tests {
         let mut tampered = s.blobs[&layer].to_vec();
         tampered[4] ^= 1;
         s.blobs.insert(layer.clone(), tampered.into());
+        let gets = s.gets.clone();
         let (remote, _) = serve(s).await;
         let dst = destination().await;
         let err = push(&copy(&dst.image, &remote, false)).await.unwrap_err();
         assert_eq!(format!("{err:#}"), format!("blob {layer} does not match its digest"));
         assert!(dst.puts.lock().unwrap().is_empty());
+        // Not started over: the bytes came whole, and wrong.
+        assert_eq!(gets.lock().unwrap()[&layer], 1);
     }
 
     #[tokio::test]
@@ -1163,5 +1275,87 @@ mod tests {
         let (remote, _) = serve(s).await;
         let err = Plan::verbatim(&remote).await.err().unwrap();
         assert!(err.to_string().ends_with("not found"), "{err}");
+    }
+
+    /// What a copy of `source` uploaded, as `push` does up to registering: the digests to register,
+    /// and the progress bar's bytes done and total.
+    async fn copied(source: &dyn Source, preserve_digests: bool) -> anyhow::Result<(Vec<String>, u64, u64)> {
+        let dst = destination().await;
+        let registry = Registry::new(&dst.image, None, true)?;
+        let uploader = Xet::new(registry.clone())?.uploader().await?;
+        let moved = Bar::default();
+        let ctx = Ctx::new(source, &registry, &uploader, &moved);
+        if preserve_digests {
+            ctx.preserve().await?
+        } else {
+            ctx.convert().await?
+        };
+        let totals = ctx.totals.into_inner();
+        uploader.finalize().await?;
+        let mut registered: Vec<_> = totals.registrations.into_iter().map(|r| r.digest).collect();
+        registered.sort();
+        Ok((registered, moved.done(), moved.total()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_that_breaks_off_is_downloaded_again_from_its_start() {
+        for (how, preserve_digests) in [(Break::Cut, false), (Break::Cut, true), (Break::Stall, false)] {
+            let mut s = Fake::default();
+            let (layer, diff) = gzipped(&mut s);
+            let config = image_config(&s);
+            s.breaks = [(layer.clone(), (1, how)), (config.clone(), (1, how))].into();
+            let gets = s.gets.clone();
+            let (remote, _) = serve(s).await;
+
+            let (registered, done, total) = copied(&remote, preserve_digests).await.unwrap();
+            let mut expected = vec![config.clone(), if preserve_digests { layer.clone() } else { diff }];
+            expected.sort();
+            assert_eq!(registered, expected);
+            // The layer counted once on the bar, though its first half was read twice.
+            assert_eq!(done, total);
+            let gets = gets.lock().unwrap();
+            assert_eq!((gets[&layer], gets[&config]), (2, 2));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_blob_that_always_breaks_off_fails_after_the_last_attempt() {
+        let mut s = Fake::default();
+        let (layer, _) = gzipped(&mut s);
+        s.breaks = [(layer.clone(), (u32::MAX, Break::Cut))].into();
+        let gets = s.gets.clone();
+        let (remote, _) = serve(s).await;
+        let err = copied(&remote, false).await.unwrap_err();
+        assert!(format!("{err:#}").starts_with(&format!("blob {layer}: the download broke off: ")), "{err:#}");
+        assert_eq!(gets.lock().unwrap()[&layer], ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn only_a_body_that_broke_off_is_attempted_again() {
+        let attempts = |e: fn() -> anyhow::Error| async move {
+            let n = std::sync::atomic::AtomicU32::new(0);
+            let r: anyhow::Result<()> = restarted(None, || async {
+                n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(e())
+            })
+            .await;
+            assert!(r.is_err());
+            n.into_inner()
+        };
+        let broken = || anyhow::Error::new(Broken { digest: "d".into(), cause: "reset".into() }).context("reading");
+        assert_eq!(attempts(broken).await, ATTEMPTS);
+        assert_eq!(attempts(|| anyhow!("blob d does not match its digest")).await, 1);
+        assert_eq!(attempts(|| anyhow!(std::io::Error::other("local read failed"))).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_upload_leaves_the_session_committable() {
+        let dst = destination().await;
+        let registry = Registry::new(&dst.image, None, true).unwrap();
+        let uploader = Xet::new(registry).unwrap().uploader().await.unwrap();
+        let mut up = uploader.file("dropped").unwrap();
+        up.write(Bytes::from(vec![7u8; 1 << 20])).await.unwrap();
+        drop(up);
+        uploader.finalize().await.unwrap();
     }
 }

@@ -47,7 +47,8 @@ deduplicate chunk by chunk.
 `hf image copy SOURCE IMAGE` brings an image from Docker Hub, ghcr.io, quay.io, nvcr.io or any other
 registry to cr.hf.co, every platform of it. The helper streams each layer from the source registry
 into Xet, not through Docker's image store, and converts layers to tar as `push` does
-(`--preserve-digests` keeps the source's digests). SOURCE is named as for `docker pull` (`busybox`,
+(`--preserve-digests` keeps the source's digests). A layer whose download breaks off, or stalls for a
+minute, starts over from its first byte, up to four times in all. SOURCE is named as for `docker pull` (`busybox`,
 `vllm/vllm-openai:v0.11.0`, `ghcr.io/org/app@sha256:…`); IMAGE without a tag takes SOURCE's. The
 source must be public, or on cr.hf.co: private images on other registries are not supported, and
 `HF_IMAGE_TOKEN_REGISTRIES` is only for registries that authenticate with the Hugging Face token.

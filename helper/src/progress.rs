@@ -43,12 +43,14 @@ pub struct Layer {
     id: String,
     size: u64,
     bar: Bar,
+    /// Bytes it counted on the bar.
+    counted: AtomicU64,
 }
 
 impl Layer {
     pub fn new(digest: &str, size: u64) -> Self {
         let hex = digest.split_once(':').map_or(digest, |(_, h)| h);
-        Self { id: hex[..hex.len().min(12)].into(), size, bar: Bar::default() }
+        Self { id: hex[..hex.len().min(12)].into(), size, bar: Bar::default(), counted: AtomicU64::new(0) }
     }
 
     pub fn state(&self, state: &str) {
@@ -57,7 +59,14 @@ impl Layer {
 
     /// Counts `n` of its bytes on the bar.
     pub fn add(&self, n: u64) {
+        self.counted.fetch_add(n, Ordering::Relaxed);
         self.bar.add(n);
+    }
+
+    /// Takes back the bytes it counted: its transfer starts over.
+    pub fn restart(&self) {
+        let n = self.counted.swap(0, Ordering::Relaxed);
+        self.bar.done.fetch_sub(n, Ordering::Relaxed);
     }
 }
 
@@ -83,6 +92,11 @@ impl Bar {
 
     pub fn total(&self) -> u64 {
         self.total.load(Ordering::Relaxed)
+    }
+
+    /// Of [`Bar::total`], the bytes moved or there already.
+    pub fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
     }
 
     /// Prints the `transfer` events.
