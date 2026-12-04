@@ -82,11 +82,13 @@ def create(token: str | None, repo: str, private: bool, resource_group_id: str |
     from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_status
 
     name = repo_name(repo)
+    if not (token := hf_token(token)):
+        raise click.ClickException("no Hugging Face token: hf auth login, HF_TOKEN or --token")
     body: dict[str, object] = {"private": True} if private else {}
     if resource_group_id:
         body["resourceGroupId"] = resource_group_id
     res = get_session().post(
-        f"{constants.ENDPOINT}/api/containers/{name}", headers=build_hf_headers(token=hf_token(token)), json=body
+        f"{constants.ENDPOINT}/api/containers/{name}", headers=build_hf_headers(token=token), json=body
     )
     if res.status_code == 409:
         if not exist_ok:
@@ -97,16 +99,11 @@ def create(token: str | None, repo: str, private: bool, resource_group_id: str |
             hf_raise_for_status(res)
         except HfHubHTTPError as e:
             raise click.ClickException(f"could not create {name}: {e}") from None
-    click.echo(res.json().get("url") or f"{constants.ENDPOINT}/containers/{name}")
-
-
-def repo_name(s: str) -> str:
-    """`<namespace>/<name>` from REPO of `create`: that, or `cr.hf.co/<namespace>/<name>`."""
-    path = s.removeprefix(f"{HF_REGISTRY}/")
-    parts = path.split("/")
-    if len(parts) != 2 or not all(parts) or ":" in path or "@" in path:
-        raise click.ClickException(f"{s!r}: expected <namespace>/<name> or {HF_REGISTRY}/<namespace>/<name>")
-    return path
+    try:
+        url = res.json().get("url")
+    except (ValueError, AttributeError):
+        url = None
+    click.echo(url or f"{constants.ENDPOINT}/containers/{name}")
 
 
 @cli.command(context_settings={"ignore_unknown_options": True})
@@ -273,6 +270,16 @@ def untag(token: str | None, image: str) -> None:
     digest = Helper(Daemon.detect()).run(["untag", str(ref)], hf_token(token))["digest"]
     click.echo(f"untagged {ref.tagged()}; the image stays as {ref.registry}/{ref.repo}@{digest}", err=True)
     click.echo(digest)
+
+
+def repo_name(s: str) -> str:
+    """`<namespace>/<name>` from REPO of `create`: that, or `cr.hf.co/<namespace>/<name>`."""
+    host, slash, rest = s.partition("/")
+    path = rest if slash and host.lower() == HF_REGISTRY else s
+    parts = path.split("/")
+    if len(parts) != 2 or not all(parts) or ":" in path or "@" in path:
+        raise click.ClickException(f"{s!r}: expected <namespace>/<name> or {HF_REGISTRY}/<namespace>/<name>")
+    return path
 
 
 def parse_or_none(s: str) -> ImageRef | None:
