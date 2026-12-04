@@ -25,7 +25,7 @@ PASSTHROUGH = {"ignore_unknown_options": True, "allow_interspersed_args": False}
 @click.option(
     "--token",
     help="Hugging Face token (default: HF_TOKEN, then the token `hf auth login` saved). "
-    "Sent only to the Hub, cr.hf.co and the registries in HF_CONTAINER_TOKEN_REGISTRIES.",
+    "Sent only to cr.hf.co and the registries in HF_CONTAINER_TOKEN_REGISTRIES.",
 )
 @click.version_option(package_name="hf-containers")
 @click.pass_context
