@@ -69,10 +69,13 @@ def hf_token(explicit: str | None) -> str | None:
     is_flag=True,
     help="Only members of the namespace can pull (default: the namespace's default visibility).",
 )
+@click.option("--description", help="A short description, shown on the repository's page (500 characters at most).")
 @click.option("--resource-group-id", help="Put the repository in this Resource Group (Team and Enterprise orgs).")
 @click.option("--exist-ok", is_flag=True, help="Succeed when the repository already exists, leaving it as it is.")
 @click.pass_obj
-def create(token: str | None, repo: str, private: bool, resource_group_id: str | None, exist_ok: bool) -> None:
+def create(
+    token: str | None, repo: str, private: bool, description: str | None, resource_group_id: str | None, exist_ok: bool
+) -> None:
     """Create a container repository on the Hub, before the first push. Prints its URL.
 
     REPO is <namespace>/<name>, or the image name cr.hf.co/<namespace>/<name>.
@@ -85,6 +88,8 @@ def create(token: str | None, repo: str, private: bool, resource_group_id: str |
     if not (token := hf_token(token)):
         raise click.ClickException("no Hugging Face token: hf auth login, HF_TOKEN or --token")
     body: dict[str, object] = {"private": True} if private else {}
+    if description:
+        body["description"] = description
     if resource_group_id:
         body["resourceGroupId"] = resource_group_id
     res = get_session().post(

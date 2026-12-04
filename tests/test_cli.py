@@ -331,14 +331,24 @@ def test_create(hfi, hub):
 
 
 def test_create_takes_the_image_name_and_options(hfi, hub):
-    args = ("--token", "hf_other", "create", "CR.HF.CO/a/b", "--private", "--resource-group-id", "rg1")
+    args = (
+        "--token",
+        "hf_other",
+        "create",
+        "CR.HF.CO/a/b",
+        "--private",
+        "--description",
+        "My app",
+        "--resource-group-id",
+        "rg1",
+    )
     done, _ = hfi(*args, HF_ENDPOINT=hub.url)
     assert done.returncode == 0, done.stderr
     (req,) = hub.requests
     assert req == {
         "path": "/api/containers/a/b",
         "auth": "Bearer hf_other",
-        "body": {"private": True, "resourceGroupId": "rg1"},
+        "body": {"private": True, "description": "My app", "resourceGroupId": "rg1"},
     }
 
 
