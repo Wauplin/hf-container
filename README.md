@@ -4,6 +4,7 @@ Fast build, push, pull and run of container images on the Hugging Face registry 
 an [`hf` CLI extension](https://huggingface.co/docs/huggingface_hub/guides/cli-extensions).
 
 ```console
+$ hf containers create acme/app [--private]           # the repository, once, before the first push
 $ hf containers build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
 $ hf containers push cr.hf.co/acme/app:v2              # an image already in your Docker store
 $ hf containers copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
@@ -69,7 +70,8 @@ its logs. The helper sends it to cr.hf.co's token endpoint on the Hub, and to no
   classic graphdriver store (except for `copy`) and Windows are not supported.
 - For `build`: the `docker` builder driver, or a `docker-container` builder.
 - A Hugging Face token with access to the image's repository: `hf auth login`, `HF_TOKEN`, or
-  `--token`.
+  `--token`. Pushes need the repository to exist: `hf containers create`, the
+  [Hub](https://huggingface.co/new-container) or its API create it.
 - The helper image, pulled on first use without registry credentials:
   `cr.hf.co/huggingface/hf-container-helper` (public, linux/amd64 and linux/arm64), pinned by digest
   for each version.

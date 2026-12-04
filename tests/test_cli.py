@@ -289,3 +289,74 @@ def test_former_names_say_to_move_then_run(old):
         f"warning: hf {old} is now hf containers: hf extensions remove {old} && hf extensions install hf-containers\n"
     )
     assert done.stdout.startswith("hf containers, version ")
+
+
+@pytest.fixture
+def hub():
+    """A fake Hub API: records each request; `hub.status` sets the answer to the next ones."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    requests: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append({"path": self.path, "auth": self.headers["Authorization"], "body": body})
+            status, answer = server.answer
+            data = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.url = f"http://127.0.0.1:{server.server_address[1]}"
+    server.requests = requests
+    server.answer = (200, {"url": f"{server.url}/containers/a/b", "name": "a/b", "id": "x"})
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+
+
+def test_create(hfi, hub):
+    done, calls = hfi("create", "a/b", HF_ENDPOINT=hub.url)
+    assert (done.returncode, done.stdout) == (0, f"{hub.url}/containers/a/b\n"), done.stderr
+    assert hub.requests == [{"path": "/api/containers/a/b", "auth": "Bearer hf_test", "body": {"private": False}}]
+    assert not calls
+
+
+def test_create_takes_the_image_name_and_options(hfi, hub):
+    args = ("--token", "hf_other", "create", "cr.hf.co/a/b", "--private", "--resource-group-id", "rg1")
+    done, _ = hfi(*args, HF_ENDPOINT=hub.url)
+    assert done.returncode == 0, done.stderr
+    (req,) = hub.requests
+    assert req == {
+        "path": "/api/containers/a/b",
+        "auth": "Bearer hf_other",
+        "body": {"private": True, "resourceGroupId": "rg1"},
+    }
+
+
+def test_create_when_it_exists(hfi, hub):
+    hub.answer = (409, {"error": "Repository already exists", "url": f"{hub.url}/containers/a/b"})
+    done, _ = hfi("create", "a/b", HF_ENDPOINT=hub.url)
+    assert done.returncode == 1 and "a/b already exists (--exist-ok to accept it)" in done.stderr
+    done, _ = hfi("create", "a/b", "--exist-ok", HF_ENDPOINT=hub.url)
+    assert (done.returncode, done.stdout) == (0, f"{hub.url}/containers/a/b\n"), done.stderr
+
+
+def test_create_says_why_the_hub_refused(hfi, hub):
+    hub.answer = (403, {"error": "Container repositories are not available yet"})
+    done, _ = hfi("create", "a/b", HF_ENDPOINT=hub.url)
+    assert done.returncode == 1 and "could not create a/b" in done.stderr and "not available yet" in done.stderr
+
+
+@pytest.mark.parametrize("bad", ["b", "a/b/c", "cr.hf.co/a/b:v1", "a/b@sha256:x", "ghcr.io/a/b"])
+def test_create_takes_a_repository(hfi, hub, bad):
+    done, _ = hfi("create", bad, HF_ENDPOINT=hub.url)
+    assert done.returncode == 1 and "expected <namespace>/<name>" in done.stderr and not hub.requests
