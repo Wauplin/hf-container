@@ -4,7 +4,7 @@ version = "0.7.2"
 edition = "2024"
 rust-version = "1.95"
 publish = false
-description = "The data plane of `hf container`: Xet transfers, containerd and the build endpoint, next to the Docker daemon"
+description = "The data plane of `hf containers`: Xet transfers, containerd and the build endpoint, next to the Docker daemon"
 
 [dependencies]
 anyhow = "1"

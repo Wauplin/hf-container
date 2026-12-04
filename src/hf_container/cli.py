@@ -1,4 +1,4 @@
-"""`hf container`: the commands. The data plane runs in the helper container (see `helper`)."""
+"""`hf containers`: the commands. The data plane runs in the helper container (see `helper`)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .helper import LAYOUT, Failed, Helper, Layout
 from .reference import ImageRef, gets_hf_token, source_registry
 
 BUILD_FLAGS = ("--push", "--load", "--output", "-o")
-"""`docker buildx build` flags that `hf container build` sets."""
+"""`docker buildx build` flags that `hf containers build` sets."""
 PASSTHROUGH = {"ignore_unknown_options": True, "allow_interspersed_args": False}
 
 
@@ -27,7 +27,7 @@ PASSTHROUGH = {"ignore_unknown_options": True, "allow_interspersed_args": False}
     help="Hugging Face token (default: HF_TOKEN, then the token `hf auth login` saved). "
     "Sent only to cr.hf.co and the registries in HF_CONTAINER_TOKEN_REGISTRIES.",
 )
-@click.version_option(package_name="hf-container")
+@click.version_option(package_name="hf-containers")
 @click.pass_context
 def cli(ctx: click.Context, token: str | None) -> None:
     """Fast build, push, pull and run on the Hugging Face registry."""
@@ -72,7 +72,7 @@ def build(token: str | None, tag: str, args: tuple[str, ...]) -> None:
     ARGS go to `docker buildx build` (context, -f, --platform, --build-arg...).
     """
     if own := next((a for a in args if a.split("=")[0] in BUILD_FLAGS), None):
-        raise click.ClickException(f"{own} is set by hf container build")
+        raise click.ClickException(f"{own} is set by hf containers build")
     image = ImageRef.parse(tag)
     start = time.monotonic()
     with ThreadPoolExecutor(2) as pool:
@@ -209,7 +209,7 @@ def delete(token: str | None, image: str) -> None:
     """Delete an image from the registry by digest, once no tag references it."""
     ref = ImageRef.parse(image)
     if not ref.digest:
-        raise click.ClickException(f"{image}: delete takes a digest (remove tags with hf container untag)")
+        raise click.ClickException(f"{image}: delete takes a digest (remove tags with hf containers untag)")
     digest = Helper(Daemon.detect()).run(["delete", str(ref)], hf_token(token))["digest"]
     click.echo(f"deleted {ref.registry}/{ref.repo}@{digest}", err=True)
     click.echo(digest)
@@ -246,17 +246,27 @@ def human_bytes(n: int) -> str:
 
 def main() -> None:
     if sys.platform == "win32":
-        sys.exit("error: hf container does not support Windows yet")
+        sys.exit("error: hf containers does not support Windows yet")
     try:
-        cli(prog_name="hf container")
+        cli(prog_name="hf containers")
     except Failed as e:
         sys.exit(e.code)
 
 
+def main_as_hf_container() -> None:
+    """`hf container`, the name in 0.7."""
+    main_moved_from("container")
+
+
 def main_as_hf_image() -> None:
-    """`hf image`, the name before 0.7: says how to move to `hf container`, then runs it."""
+    """`hf image`, the name before 0.7."""
+    main_moved_from("image")
+
+
+def main_moved_from(old: str) -> None:
+    """`hf <old>`, a former name: says how to move to `hf containers`, then runs it."""
     click.echo(
-        "warning: hf image is now hf container: hf extensions remove image && hf extensions install hf-container",
+        f"warning: hf {old} is now hf containers: hf extensions remove {old} && hf extensions install hf-containers",
         err=True,
     )
     main()

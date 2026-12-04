@@ -1,31 +1,31 @@
-# hf container
+# hf containers
 
 Fast build, push, pull and run of container images on the Hugging Face registry (`cr.hf.co`), as
 an [`hf` CLI extension](https://huggingface.co/docs/huggingface_hub/guides/cli-extensions).
 
 ```console
-$ hf container build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
-$ hf container push cr.hf.co/acme/app:v2              # an image already in your Docker store
-$ hf container copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
-$ hf container pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
-$ hf container run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
-$ hf container untag cr.hf.co/acme/app:v2             # the tag; the image stays, by digest
-$ hf container delete cr.hf.co/acme/app@sha256:…      # an image no tag points to
+$ hf containers build -t cr.hf.co/acme/app:v2 .        # your Dockerfile, your buildx
+$ hf containers push cr.hf.co/acme/app:v2              # an image already in your Docker store
+$ hf containers copy busybox cr.hf.co/acme/busybox     # from any registry; private ones after docker login
+$ hf containers pull cr.hf.co/acme/app:v2 [-o dir]     # into Docker, or an OCI layout
+$ hf containers run --rm cr.hf.co/acme/app:v2          # pulls first if needed, then docker run
+$ hf containers untag cr.hf.co/acme/app:v2             # the tag; the image stays, by digest
+$ hf containers delete cr.hf.co/acme/app@sha256:…      # an image no tag points to
 ```
 
-Images stay plain OCI: anything pushed with `hf container` pulls with `docker pull`, and
-`hf container pull` reads images pushed with `docker push`.
+Images stay plain OCI: anything pushed with `hf containers` pulls with `docker pull`, and
+`hf containers pull` reads images pushed with `docker push`.
 
 ## Install
 
 ```console
-$ hf extensions install hf-container
+$ hf extensions install hf-containers
 ```
 
-`hf container` was `hf image` until 0.7. An `hf image` install keeps working, and once updated says
-how to move: `hf extensions remove image && hf extensions install hf-container`. The `HF_IMAGE_*`
-variables are now `HF_CONTAINER_*`, and the Xet caches start over in a new volume:
-`docker volume rm hf-image-cache` frees the old one.
+`hf containers` was `hf container` in 0.7 and `hf image` before. Those installs keep working, and
+once updated say how to move: `hf extensions remove container && hf extensions install hf-containers`
+(`remove image` for `hf image`). From `hf image`, the `HF_IMAGE_*` variables are now
+`HF_CONTAINER_*`, and `docker volume rm hf-image-cache` frees the old Xet caches.
 
 ## Why it is fast
 
@@ -49,7 +49,7 @@ deduplicate chunk by chunk.
 
 ## How it runs
 
-`hf container` is a small Python CLI that drives `docker`. The work runs in a helper container next
+`hf containers` is a small Python CLI that drives `docker`. The work runs in a helper container next
 to the Docker daemon: [`hf-container-helper`](helper) (Rust), with containerd's socket (except for `copy`)
 and a named volume for the Xet caches. `build` runs it in BuildKit's network and points `docker buildx build` at it.
 The same path covers rootful and rootless Docker on Linux, and Docker in a macOS VM (tested with
@@ -96,7 +96,7 @@ $ uv run ruff check && uv run pytest                                     # the C
 $ cd helper && cargo clippy --all-targets -- -D warnings && cargo test   # the helper (needs protoc)
 $ DOCKER_BUILD=1 scripts/helper-image.sh                                 # hf-container-helper:dev, built in your daemon
 $ export HF_CONTAINER_HELPER_IMAGE=hf-container-helper:dev
-$ scripts/dev-install.sh                                                 # `hf container` runs this checkout
+$ scripts/dev-install.sh                                                # `hf containers` runs this checkout
 ```
 
 `scripts/release.sh X.Y.Z` bumps the version, publishes its helper image (the Release workflow),

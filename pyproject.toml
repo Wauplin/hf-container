@@ -1,5 +1,5 @@
 [project]
-name = "hf-container"
+name = "hf-containers"
 version = "0.7.2"
 description = "Fast build, push, pull and run of container images on the Hugging Face registry"
 readme = "README.md"
@@ -8,12 +8,13 @@ license = "Apache-2.0"
 dependencies = ["click>=8.1", "huggingface_hub>=1.0"]
 
 [project.urls]
-Repository = "https://github.com/huggingface/hf-container"
+Repository = "https://github.com/huggingface/hf-containers"
 
 # The hf CLI runs the console script named hf-<name> as `hf <name>`.
 [project.scripts]
-hf-container = "hf_container.cli:main"
-# Installs of `hf image`, the name before 0.7, update to this script.
+hf-containers = "hf_container.cli:main"
+# Installs of `hf container` (0.7) and `hf image` (before 0.7) update to these scripts.
+hf-container = "hf_container.cli:main_as_hf_container"
 hf-image = "hf_container.cli:main_as_hf_image"
 
 [dependency-groups]

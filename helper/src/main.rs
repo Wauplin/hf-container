@@ -7,7 +7,7 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The data plane of `hf container`, run by the CLI as a container next to the Docker daemon.
+/// The data plane of `hf containers`, run by the CLI as a container next to the Docker daemon.
 #[derive(Parser)]
 #[command(name = "hf-container-helper", version)]
 struct Cli {

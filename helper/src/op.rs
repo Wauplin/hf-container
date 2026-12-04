@@ -1,4 +1,4 @@
-//! What the helper runs for the `hf container` CLI, next to the Docker daemon (in its VM on macOS, in
+//! What the helper runs for the `hf containers` CLI, next to the Docker daemon (in its VM on macOS, in
 //! rootlesskit's namespace for rootless Docker), where containerd's socket and BuildKit's network
 //! are local. The HF token is the first line of stdin; for `copy`, the second is the source registry's
 //! Docker login (JSON, `{}` for none). The next line, or EOF, stops it. Results are JSON lines on stdout.
@@ -170,10 +170,10 @@ impl Op {
             false => format!("  index {} (tagged {})", i.digest, i.tags.join(", ")),
         }));
         lines.push("remove them first:".into());
-        lines.extend(refs.tags.iter().map(|t| format!("  hf container untag {name}:{t}")));
+        lines.extend(refs.tags.iter().map(|t| format!("  hf containers untag {name}:{t}")));
         for i in &refs.indexes {
-            lines.extend(i.tags.iter().map(|t| format!("  hf container untag {name}:{t}")));
-            lines.push(format!("  hf container delete {name}@{}", i.digest));
+            lines.extend(i.tags.iter().map(|t| format!("  hf containers untag {name}:{t}")));
+            lines.push(format!("  hf containers delete {name}@{}", i.digest));
         }
         anyhow!(lines.join("\n"))
     }
@@ -267,9 +267,9 @@ mod tests {
                 "  tag arm64".into(),
                 format!("  index {i} (tagged multi)"),
                 "remove them first:".into(),
-                "  hf container untag cr.hf.co/acme/app:arm64".into(),
-                "  hf container untag cr.hf.co/acme/app:multi".into(),
-                format!("  hf container delete cr.hf.co/acme/app@{i}"),
+                "  hf containers untag cr.hf.co/acme/app:arm64".into(),
+                "  hf containers untag cr.hf.co/acme/app:multi".into(),
+                format!("  hf containers delete cr.hf.co/acme/app@{i}"),
             ]
             .join("\n")
         );

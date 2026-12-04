@@ -54,7 +54,7 @@ else:
 
 @pytest.fixture
 def hfi(tmp_path: Path):
-    """Runs `hf container <args>`; returns the result and the docker calls."""
+    """Runs `hf containers <args>`; returns the result and the docker calls."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     (bin_dir / "docker").write_text(FAKE_DOCKER)
@@ -264,7 +264,7 @@ def test_build_hands_the_gateway_credentials_through_a_private_docker_config(hfi
 
 def test_build_sets_its_own_output(hfi):
     done, calls = hfi("build", "-t", "cr.hf.co/a/b:v1", "--push", "ctx")
-    assert done.returncode == 1 and "--push is set by hf container build" in done.stderr
+    assert done.returncode == 1 and "--push is set by hf containers build" in done.stderr
     assert calls == []
 
 
@@ -277,12 +277,15 @@ def test_helper_exit_code(hfi):
 def test_windows_is_refused():
     code = "import sys; from hf_container.cli import main; sys.platform = 'win32'; main()"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
-    assert (done.returncode, done.stderr) == (1, "error: hf container does not support Windows yet\n")
+    assert (done.returncode, done.stderr) == (1, "error: hf containers does not support Windows yet\n")
 
 
-def test_hf_image_says_to_move_then_runs():
-    code = "from hf_container.cli import main_as_hf_image; main_as_hf_image()"
+@pytest.mark.parametrize("old", ["container", "image"])
+def test_former_names_say_to_move_then_run(old):
+    code = f"from hf_container.cli import main_as_hf_{old}; main_as_hf_{old}()"
     done = subprocess.run([sys.executable, "-c", code, "--version"], capture_output=True, text=True)
     assert done.returncode == 0
-    assert done.stderr.startswith("warning: hf image is now hf container: hf extensions remove image && ")
-    assert done.stdout.startswith("hf container, version ")
+    assert done.stderr == (
+        f"warning: hf {old} is now hf containers: hf extensions remove {old} && hf extensions install hf-containers\n"
+    )
+    assert done.stdout.startswith("hf containers, version ")
