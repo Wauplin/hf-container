@@ -64,7 +64,11 @@ def hf_token(explicit: str | None) -> str | None:
 
 @cli.command()
 @click.argument("repo")
-@click.option("--private", is_flag=True, help="Only members of the namespace can pull (default: public).")
+@click.option(
+    "--private",
+    is_flag=True,
+    help="Only members of the namespace can pull (default: the namespace's default visibility).",
+)
 @click.option("--resource-group-id", help="Put the repository in this Resource Group (Team and Enterprise orgs).")
 @click.option("--exist-ok", is_flag=True, help="Succeed when the repository already exists, leaving it as it is.")
 @click.pass_obj
@@ -78,7 +82,7 @@ def create(token: str | None, repo: str, private: bool, resource_group_id: str |
     from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_status
 
     name = repo_name(repo)
-    body: dict[str, object] = {"private": private}
+    body: dict[str, object] = {"private": True} if private else {}
     if resource_group_id:
         body["resourceGroupId"] = resource_group_id
     res = get_session().post(
